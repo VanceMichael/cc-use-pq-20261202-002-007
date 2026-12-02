@@ -1,7 +1,7 @@
 import type {Entity, Unit, View} from '../core/store.js';
 import type {Actor} from '../core/access.js';
 import {member, owns, role} from '../core/access.js';
-import {boundedTime, choice, fail, id, instant, integer, list, object, text, unique, version} from '../core/input.js';
+import {boundedTime, choice, fail, id, instant, integer, list, object, optionalText, text, unique, version} from '../core/input.js';
 import type {Instant,Json} from '../core/input.js';
 import {agreementParties} from '../commission/agreement.js';
 import {availableForRelease} from '../plant/lots.js';
@@ -9,6 +9,12 @@ import type {Lot} from '../plant/lots.js';
 import type {Receiver} from './receivers.js';
 import {recallsFor} from './recallScope.js';
 import {holdUnits} from './holds.js';
+
+export interface VoidMark {
+  at: Instant;
+  by: string;
+  reason: string;
+}
 
 export interface LoadLine {
   lot: string;
@@ -50,6 +56,23 @@ export interface RecoveryEntry extends Entity {
   occurredAt: Instant;
   reference: string;
   reportedBy: string;
+  /** 实物段/箱号；用于把处置凭据与相邻箱的隔离凭据区分开。 */
+  segment?: string;
+  /** 销毁先于运输签收且箱号不能明确对应时，先保管待核，不计入结案。 */
+  state?: 'confirmed' | 'pending_verification';
+  pendingReason?: string;
+  verified?: {at: Instant; by: string; note?: string};
+  /** 证据作废后记录保留，但不再参与数量加计。 */
+  voided?: VoidMark;
+}
+
+export function recoveryFor(view: View, dispatch: string, lot: string) {
+  return view.all<RecoveryEntry>('recovery').filter(item => item.dispatch === dispatch && item.lot === lot);
+}
+
+/** 参与召回核对的处置凭据：已确认且未作废；保管待核与已作废记录不加计。 */
+export function countedRecoveryFor(view: View, dispatch: string, lot: string) {
+  return recoveryFor(view, dispatch, lot).filter(item => !item.voided && item.state !== 'pending_verification');
 }
 
 export function shippingParties(item: Dispatch): string[] {
@@ -75,10 +98,6 @@ export function exposure(view: View, lotId: string) {
       unresolved: dispatch.arrival?.lines.find(item => item.lot === lotId)?.short ?? line.qty,
     }] : [];
   });
-}
-
-export function recoveryFor(view: View, dispatch: string, lot: string) {
-  return view.all<RecoveryEntry>('recovery').filter(item => item.dispatch === dispatch && item.lot === lot);
 }
 
 export function stock(view: View, lot: Lot) {
@@ -222,6 +241,7 @@ export function fileRecovery(tx: Unit, body: Json): RecoveryEntry {
   }
   const units = integer(body, 'units', 1, line.qty);
   const action = choice(body, 'action', ['secured', 'destroyed']);
+  const segment = optionalText(body, 'segment', 80);
   const recorded = prior.reduce((sum, row) => sum + row.units, 0);
   const locationCount = prior.filter(row => row.location === location).reduce((sum, row) => sum + row.units, 0);
   const locationLimit = arrival
@@ -237,13 +257,25 @@ export function fileRecovery(tx: Unit, body: Json): RecoveryEntry {
       tx.require<Dispatch>('dispatch', entry.dispatch)[entry.location] === tx.actor.org)) {
     fail('recovery_reference', '该处置凭证已经登记');
   }
+  // 销毁确认早于运输签收录入，且上一张实物凭据（同发货行最近凭据）的箱段不能明确对应时，
+  // 先保持保管待核：记录照存、编号照占，但不参与召回数量加计。
+  const signedAt = dispatch.arrival?.signedAt;
+  const beforeReceipt = !dispatch.arrival || (signedAt !== undefined && occurredAt < signedAt);
+  const previous = prior.filter(row => !row.voided)
+    .sort((a, b) => a.occurredAt.localeCompare(b.occurredAt) || a.id.localeCompare(b.id)).at(-1);
+  const segmentUncertain = !segment || !previous?.segment || segment !== previous.segment;
+  const pending = action === 'destroyed' && beforeReceipt && segmentUncertain;
   const entry = tx.insert<RecoveryEntry>('recovery', {
     id: id(body, 'recovery'), revision: 1, dispatch: dispatch.id, lot: lotId, units, location, action,
     occurredAt, reference, reportedBy: tx.actor.id,
+    ...(segment ? {segment} : {}),
+    ...(pending ? {state: 'pending_verification' as const, pendingReason: 'destruction_before_receipt'} : {state: 'confirmed' as const}),
   });
   tx.change('dispatch', dispatch, {});
-  tx.audit({kind: 'distribution.recovered', subject: lotId, orgs: agreementParties(lot),
-    detail: {dispatch: dispatch.id, entry: entry.id, units, location, action}});
+  tx.audit({kind: pending ? 'distribution.recovery-pending' : 'distribution.recovered', subject: lotId,
+    orgs: agreementParties(lot),
+    detail: {dispatch: dispatch.id, entry: entry.id, units, location, action,
+      ...(pending ? {state: 'pending_verification', reason: 'destruction_before_receipt', segment} : {})}});
   return entry;
 }
 

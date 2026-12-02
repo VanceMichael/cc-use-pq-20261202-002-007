@@ -13,7 +13,8 @@ import {lotDeviations} from '../plant/deviations.js';
 import {dispatchView,stock} from './dispatch.js';
 import type {Dispatch} from './dispatch.js';
 import {activeHolds} from './holds.js';
-import {recallsFor} from './recallScope.js';
+import {activeRecallsFor,recallsFor} from './recallScope.js';
+import {canSeePhysical,dispositionHistory,physicalLedger} from './custody.js';
 
 function qualification(view:View,lot:Lot,at:Instant) {
   try {
@@ -33,10 +34,24 @@ export function publicLot(view:View,lotId:string) {
     fail('not_found','没有可查询的放行批次',404);
   }
   const {artwork,contract}=authorities(view,lot);
-  const recalled=recallsFor(view,lot).length>0;
+  const notices=recallsFor(view,lot);
+  const active=activeRecallsFor(view,lot);
+  const recalled=notices.length>0;
+  const dispositions=dispositionHistory(view,lot.id);
+  const activeRecallBrief=active.map(item=>({id:item.id,reason:item.reason,scope:item.scope,raisedAt:item.raisedAt}));
   return {
     lot:lot.id,product:contract.terms.product,producedAt:lot.producedAt,
-    releasedAt:lot.release.at,label:artwork.panel,advice:recalled?'停止销售并联系委托方':'可查询',
+    releasedAt:lot.release.at,label:artwork.panel,
+    advice:recalled?'停止销售并联系委托方':'可查询',
+    // 007：公开查询明确当前是否仍受生效通知限制，并保留历史通知与处置凭据。
+    restricted:active.length>0,
+    currentlyRestricted:active.length>0,
+    activeNotices:activeRecallBrief,
+    activeRecalls:activeRecallBrief,
+    notices:notices.map(item=>({id:item.id,status:item.status,reason:item.reason,raisedAt:item.raisedAt,
+      scope:item.scope,corrected:Boolean(item.originalScope && JSON.stringify(item.originalScope)!==JSON.stringify(item.scope))})),
+    dispositions,
+    history:dispositions,
   };
 }
 
@@ -71,7 +86,13 @@ export function caseDesk(view:View,actor:Actor,at:Instant) {
 export function traceLot(view:View,actor:Actor,lotId:string,at:Instant) {
   role(actor,'brand','plant','lab','warehouse');
   const lot=view.require<Lot>('lot',lotId);
-  member(actor,...agreementParties(lot));
+  if (actor.role==='warehouse') {
+    if (!canSeePhysical(view,actor,lot)) {
+      fail('not_found','记录不存在',404);
+    }
+  } else {
+    member(actor,...agreementParties(lot));
+  }
   const {contract,artwork}=authorities(view,lot);
   const reason=qualification(view,lot,at);
   const inventory=stock(view,lot);
@@ -84,7 +105,10 @@ export function traceLot(view:View,actor:Actor,lotId:string,at:Instant) {
     contractedProduct:contract.terms.product,
     holds:activeHolds(view,lot.id),
     deviations:lotDeviations(view,lot.id),
-    recalls:recallsFor(view,lot).map(({id,status})=>({id,status})),
+    recalls:recallsFor(view,lot).map(item=>({id:item.id,status:item.status,reason:item.reason,
+      scope:item.scope,originalScope:item.originalScope??item.scope})),
+    custody:physicalLedger(view,actor,lotId),
+    dispositions:dispositionHistory(view,lot.id),
   };
 }
 

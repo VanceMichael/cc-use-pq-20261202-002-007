@@ -35,6 +35,61 @@ export function id(row: Json, field: string): string {
   return value;
 }
 
+export function optionalText(row: Json, key: string, max = 180): string | undefined {
+  const value = row[key];
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value !== 'string' || !value.trim() || value.length > max ||
+      /[\u0000-\u001f\u007f]/u.test(value)) {
+    fail('invalid_field', '字段无效：' + key, 422);
+  }
+  return value.trim();
+}
+
+export function optionalId(row: Json, field: string): string | undefined {
+  const value = optionalText(row, field, 80);
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/.test(value)) {
+    fail('invalid_identifier', '编号格式无效：' + field, 422);
+  }
+  return value;
+}
+
+/** Accept a canonical field plus legacy/alias spellings from request bodies. */
+export function aliased(body: Json, spec: Record<string, readonly string[]>): Json {
+  const out: Json = {...body};
+  for (const [canonical, names] of Object.entries(spec)) {
+    if (out[canonical] !== undefined && out[canonical] !== null && out[canonical] !== '') {
+      continue;
+    }
+    for (const name of names) {
+      const value = body[name];
+      if (value !== undefined && value !== null && value !== '') {
+        out[canonical] = value;
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+export function stringList(value: unknown, field: string, max = 50): string[] {
+  if (value === undefined || value === null) {
+    return [];
+  }
+  const rows = list({[field]: value}, field, max);
+  return rows.map((entry, index) => {
+    if (typeof entry !== 'string' || !entry.trim() || entry.trim().length > 80 ||
+        /[\u0000-\u001f\u007f]/u.test(entry)) {
+      fail('invalid_field', '列表项无效：' + field + '[' + index + ']', 422);
+    }
+    return entry.trim();
+  });
+}
+
 export function integer(row: Json, field: string, low = 1, high = 1_000_000): number {
   const value = row[field];
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < low || value > high) {
